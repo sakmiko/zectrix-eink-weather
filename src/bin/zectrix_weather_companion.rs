@@ -2,6 +2,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -10,10 +11,10 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zectrix_eink_weather::{
-    FramePublisher, PublishDecision, WeatherProviderConfig, WeatherRenderConfig, WeatherSnapshot,
-    ZectrixPublisher, ZectrixPublisherConfig, env_or, env_parse, fetch_weather_snapshot,
-    load_dotenv_if_present, load_location_catalog, preset_cold_snow, preset_rain_radar,
-    preset_sunny_clear, render_weather_dashboard, search_locations,
+    ALL_PRESET_NAMES, FramePublisher, PublishDecision, WeatherProviderConfig, WeatherRenderConfig,
+    WeatherSnapshot, ZectrixPublisher, ZectrixPublisherConfig, build_http_client, env_or,
+    env_parse, fetch_weather_snapshot, fetch_weather_snapshot_with_client, load_dotenv_if_present,
+    preset_by_name, preset_rain_radar, render_weather_dashboard, search_locations,
     validate_weather_page_id_with_reserved,
 };
 
@@ -91,7 +92,7 @@ fn dispatch_cli() -> Result<(), Box<dyn Error>> {
         load_dotenv_if_present();
     }
 
-    // 0.0 帮助与版本说明：--help / -h / --version / -v
+    // 0.0 帮助与版本说明：--help / -h / --version / -v / --list-presets
     if args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
         print_cli_help();
         return Ok(());
@@ -101,12 +102,23 @@ fn dispatch_cli() -> Result<(), Box<dyn Error>> {
         println!("ZECTRIX NOTE4 400x300 1-bit E-Ink Keyless Multi-Source Weather Station");
         return Ok(());
     }
+    if args.iter().any(|a| a == "--list-presets") {
+        println!("内置离线气象场景预设（共 {} 种）：", ALL_PRESET_NAMES.len());
+        for &name in ALL_PRESET_NAMES {
+            if let Some(snap) = preset_by_name(name, 2) {
+                println!(
+                    "  - {:<12} | {}·{} | {} ({}°C) | 短临：{}",
+                    name, snap.city, snap.district, snap.condition, snap.temp_c, snap.radar_summary
+                );
+            }
+        }
+        return Ok(());
+    }
 
     // 0. 快速地址簿检索：--list-locations [keyword]
     if let Some(pos) = args.iter().position(|a| a == "--list-locations") {
         let kw = args.get(pos + 1).map(String::as_str).unwrap_or("");
         let cfg = WeatherProviderConfig::from_env();
-        let catalog = load_location_catalog(cfg.city_map_file.as_deref());
         let matches = search_locations(kw, cfg.city_map_file.as_deref());
         println!(
             "地址簿匹配结果（共 {} 条，关键词=\"{}\"）：",
@@ -162,26 +174,46 @@ fn dispatch_cli() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    // 1. 本地预览模式：--preview [rain|sunny|snow|live] [output.png]
+    // 1. 本地预览模式：--preview [预设名|all|live] [output.png|output_dir]
     if let Some(pos) = args.iter().position(|a| a == "--preview") {
-        let default_mode = env_or("WEATHER_DEFAULT_PREVIEW_MODE", "rain");
+        let default_mode = env_or("WEATHER_DEFAULT_PREVIEW_MODE", "thunder");
         let mode = args.get(pos + 1).map(String::as_str).unwrap_or(&default_mode);
+        let pub_cfg = ZectrixPublisherConfig::from_env();
+        let render_cfg = WeatherRenderConfig::from_env();
+
+        if mode.eq_ignore_ascii_case("all") {
+            let out_dir = args.get(pos + 2).map(String::as_str).unwrap_or("previews");
+            fs::create_dir_all(out_dir)?;
+            for &name in ALL_PRESET_NAMES {
+                if let Some(snap) = preset_by_name(name, pub_cfg.page_id) {
+                    let rendered = render_weather_dashboard(snap, render_cfg.clone())?;
+                    let file_path = Path::new(out_dir).join(format!("preview_{name}.png"));
+                    rendered.frame.write_png(&file_path)?;
+                    println!("已生成 400x300 墨水屏预设预览图：{}", file_path.display());
+                }
+            }
+            return Ok(());
+        }
+
         let default_out = env_or("WEATHER_PREVIEW_PATH", "weather_preview.png");
         let out_path = args.get(pos + 2).map(String::as_str).unwrap_or(&default_out);
-        let pub_cfg = ZectrixPublisherConfig::from_env();
         let mut cfg = WeatherProviderConfig::from_env();
         if let Some(lpos) = args.iter().position(|a| a == "--location")
             && let Some(loc_q) = args.get(lpos + 1)
         {
             cfg.apply_location(loc_q);
         }
-        let snap = match mode {
-            "sunny" => preset_sunny_clear(pub_cfg.page_id),
-            "snow" => preset_cold_snow(pub_cfg.page_id),
-            "live" => fetch_weather_snapshot(&cfg, pub_cfg.page_id)?,
-            _ => preset_rain_radar(pub_cfg.page_id),
+        let snap = if mode.eq_ignore_ascii_case("live") {
+            fetch_weather_snapshot(&cfg, pub_cfg.page_id)?
+        } else {
+            preset_by_name(mode, pub_cfg.page_id).ok_or_else(|| {
+                format!(
+                    "未知的预览预设 \"{mode}\"；可用预设：{}，或使用 live / all",
+                    ALL_PRESET_NAMES.join(", ")
+                )
+            })?
         };
-        let rendered = render_weather_dashboard(snap, WeatherRenderConfig::from_env())?;
+        let rendered = render_weather_dashboard(snap, render_cfg)?;
         rendered.frame.write_png(out_path)?;
         println!("已生成 400x300 墨水屏气象站预览图：{out_path}");
         return Ok(());
@@ -216,7 +248,9 @@ fn print_cli_help() {
 操作模式:
   --query [城市/区县/坐标] 实时从配置源拉取并打印指定地点天气明细终端摘要
   --list-locations [关键词] 检索内置全国区县经纬度与站点代码地址簿
-  --preview [模式] [文件]   在本地离线生成 400x300 1-bit 墨水屏预览图（模式可选: live|rain|sunny|snow，默认 rain）
+  --list-presets           列出所有 14 种内置气象场景预设
+  --preview [模式] [路径]   在本地离线生成 400x300 1-bit 墨水屏预览图
+                           模式可选: live | all | {}
   --check                  查询后台常驻服务的健康状态探针（默认 127.0.0.1:9597）
   --trigger-refresh        触发后台服务立即拉取最新气象数据并推送上屏
   --once                   单次运行：完成数据抓取和推送后立即退出
@@ -224,7 +258,8 @@ fn print_cli_help() {
 常驻运行:
   直接运行程序无参数时，将作为守护服务启动，按照环境变量 WEATHER_REFRESH_SECONDS 持续同步并推送。
 "#,
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION"),
+        ALL_PRESET_NAMES.join(" | ")
     );
 }
 
@@ -254,7 +289,6 @@ fn spawn_control_server(ctrl: Arc<RuntimeControl>) -> Option<thread::JoinHandle<
         Ok(v) => v,
         Err(_) => "127.0.0.1:9597".to_owned(),
     };
-    // 页面切换和地区修改接口没有鉴权，只允许本机访问。
     if !addr
         .parse::<std::net::SocketAddr>()
         .is_ok_and(|address| address.ip().is_loopback())
@@ -281,6 +315,7 @@ fn spawn_control_server(ctrl: Arc<RuntimeControl>) -> Option<thread::JoinHandle<
 
 fn handle_control_client(mut stream: TcpStream, ctrl: &Arc<RuntimeControl>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut buf = [0_u8; 1024];
     let n = stream.read(&mut buf).unwrap_or(0);
     let req = String::from_utf8_lossy(&buf[..n]);
@@ -299,13 +334,20 @@ fn handle_control_client(mut stream: TcpStream, ctrl: &Arc<RuntimeControl>) {
             .ok()
             .and_then(|g| g.clone())
             .unwrap_or_default();
-        let (city_str, temp_val, cond_str) = ctrl
+        let (city_str, temp_val, cond_str, sources_str) = ctrl
             .last_snapshot
             .lock()
             .ok()
             .and_then(|g| g.clone())
-            .map(|s| (format!("{}·{}", s.city, s.district), s.temp_c, s.condition))
-            .unwrap_or_else(|| ("未拉取".into(), 0, "-".into()));
+            .map(|s| {
+                (
+                    format!("{}·{}", s.city, s.district),
+                    s.temp_c,
+                    s.condition,
+                    s.source_tag,
+                )
+            })
+            .unwrap_or_else(|| ("未拉取".into(), 0, "-".into(), String::new()));
 
         let healthy = fails < ctrl.max_fail_streak && last_ok > 0;
         let code = if healthy { 200 } else { 503 };
@@ -318,6 +360,7 @@ fn handle_control_client(mut stream: TcpStream, ctrl: &Arc<RuntimeControl>) {
             "location": city_str,
             "temp_c": temp_val,
             "condition": cond_str,
+            "sources": sources_str,
             "last_frame_sha256": last_hash,
             "uptime_seconds": now_u64.saturating_sub(ctrl.started_at),
             "last_ok_age_seconds": if last_ok == 0 {
@@ -327,7 +370,8 @@ fn handle_control_client(mut stream: TcpStream, ctrl: &Arc<RuntimeControl>) {
             },
             "push_success_count": ok_cnt,
             "push_fail_streak": fails,
-        }).to_string();
+        })
+        .to_string();
         write_http_response(&mut stream, code, "application/json", body.as_bytes());
     } else if path.starts_with("/refresh") {
         ctrl.trigger_immediate_refresh();
@@ -339,7 +383,12 @@ fn handle_control_client(mut stream: TcpStream, ctrl: &Arc<RuntimeControl>) {
             .or_else(|| query.strip_prefix("?keyword="))
             .unwrap_or("");
         let Some(kw) = decode_query_component(kw_raw) else {
-            write_http_response(&mut stream, 400, "application/json", br#"{"error":"invalid query encoding"}"#);
+            write_http_response(
+                &mut stream,
+                400,
+                "application/json",
+                br#"{"error":"invalid query encoding"}"#,
+            );
             return;
         };
         let cfg = ctrl.provider_cfg.lock().map(|g| g.clone()).unwrap();
@@ -357,7 +406,12 @@ fn handle_control_client(mut stream: TcpStream, ctrl: &Arc<RuntimeControl>) {
             }
         }
         let Some(location) = location else {
-            write_http_response(&mut stream, 400, "application/json", br#"{"error":"missing or invalid location"}"#);
+            write_http_response(
+                &mut stream,
+                400,
+                "application/json",
+                br#"{"error":"missing or invalid location"}"#,
+            );
             return;
         };
         if let Ok(mut cfg) = ctrl.provider_cfg.lock() {
@@ -408,11 +462,12 @@ fn handle_control_client(mut stream: TcpStream, ctrl: &Arc<RuntimeControl>) {
             let mut lon_q = None;
             let mut lat_q = None;
             for pair in query.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
+                if let Some((k, raw_v)) = pair.split_once('=') {
+                    let v = decode_query_component(raw_v).unwrap_or_else(|| raw_v.to_owned());
                     match k {
-                        "q" | "location" => cfg.apply_location(v),
-                        "name" | "city" => city_q = Some(v.to_owned()),
-                        "district" => dist_q = Some(v.to_owned()),
+                        "q" | "location" => cfg.apply_location(&v),
+                        "name" | "city" => city_q = Some(v),
+                        "district" => dist_q = Some(v),
                         "lon" => lon_q = v.parse::<f64>().ok(),
                         "lat" => lat_q = v.parse::<f64>().ok(),
                         _ => {}
@@ -645,6 +700,16 @@ fn run_daemon(run_once: bool) -> Result<(), Box<dyn Error>> {
     {
         provider_cfg.apply_location(loc_q);
     }
+    // 在守护进程启动时构建可复用的 HTTP 客户端与 ZectrixPublisher，避免每次轮询重建 TLS 连接池
+    let weather_http_client = build_http_client(&provider_cfg)?;
+    let mut publisher = ZectrixPublisher::new(
+        &api_key,
+        &pub_cfg.base_url,
+        &pub_cfg.device_id,
+        pub_cfg.page_id,
+        pub_cfg.allow_reserved_override,
+    )?;
+
     let render_cfg = WeatherRenderConfig::from_env();
     let ctrl = RuntimeControl::new(
         pub_cfg.device_id.clone(),
@@ -696,7 +761,8 @@ fn run_daemon(run_once: bool) -> Result<(), Box<dyn Error>> {
         active_render_cfg.previous_frame_hash = prev_hash;
 
         let mut push_succeeded = true;
-        match fetch_weather_snapshot(&active_cfg, active_page_id) {
+        match fetch_weather_snapshot_with_client(&weather_http_client, &active_cfg, active_page_id)
+        {
             Ok(snap) => {
                 if let Ok(mut s_guard) = ctrl.last_snapshot.lock() {
                     *s_guard = Some(snap.clone());
@@ -709,13 +775,15 @@ fn run_daemon(run_once: bool) -> Result<(), Box<dyn Error>> {
                 }
 
                 if output.publish_decision == PublishDecision::Publish || forced {
-                    let mut publisher = ZectrixPublisher::new(
-                        &api_key,
-                        &pub_cfg.base_url,
-                        &pub_cfg.device_id,
-                        active_page_id,
-                        pub_cfg.allow_reserved_override,
-                    )?;
+                    if publisher.page_id() != active_page_id {
+                        publisher = ZectrixPublisher::new(
+                            &api_key,
+                            &pub_cfg.base_url,
+                            &pub_cfg.device_id,
+                            active_page_id,
+                            pub_cfg.allow_reserved_override,
+                        )?;
+                    }
                     match publisher.publish(&output) {
                         Ok(()) => {
                             eprintln!(
@@ -768,7 +836,8 @@ fn run_daemon(run_once: bool) -> Result<(), Box<dyn Error>> {
         let sleep_secs = if push_succeeded {
             refresh_interval
         } else {
-            retry_interval
+            let streak = ctrl.push_fail_streak.load(Ordering::Relaxed).saturating_sub(1).min(4) as u32;
+            retry_interval.saturating_mul(1_u64 << streak).min(300)
         };
         let (lock, cvar) = &ctrl.wake_signal;
         if let Ok(guard) = lock.lock() {
@@ -792,7 +861,6 @@ fn read_api_key() -> Result<String, Box<dyn Error>> {
             return Ok(trimmed.to_owned());
         }
     }
-    // 兜底读取本机存在的密钥文件
     for fallback in [
         "/var/lib/zectrix-weather/secrets/zectrix_api_key",
         "/var/lib/zectrix-calendar/secrets/zectrix_api_key",

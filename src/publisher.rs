@@ -123,6 +123,10 @@ impl ZectrixPublisher {
             })?;
         Ok(Self { client, cfg })
     }
+
+    pub fn page_id(&self) -> u8 {
+        self.cfg.page_id
+    }
 }
 
 #[cfg(test)]
